@@ -363,6 +363,12 @@ xal_is_dirty(struct xal *xal)
 	return atomic_load(xal->dirty);
 }
 
+void
+xal_mark_dirty(struct xal *xal)
+{
+	atomic_store(xal->dirty, true);
+}
+
 int
 xal_get_seq_lock(struct xal *xal)
 {
