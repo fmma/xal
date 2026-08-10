@@ -194,8 +194,7 @@ xal_get_root(struct xal *xal);
  * Returns true if breaking changes to the mounted file-system have been found, which
  * invalidates the representation of the file-system in the xal->root field.
  * 
- * @note If the xal struct was not opened with backend "fiemap", this will always
- * return false.
+ * @note If the xal struct was not opened with backend "fiemap", change detection is not supported.
  * 
  * @param xal The xal struct obtained when opened with xal_open()
  * 
@@ -204,6 +203,18 @@ xal_get_root(struct xal *xal);
  */
 bool
 xal_is_dirty(struct xal *xal);
+
+/**
+ * Returns true if the representation of the file-system in the xal->root field cannot be
+ * read, either because breaking changes have been found or because the pools are currently
+ * being rewritten.
+ *
+ * @param xal The xal struct obtained when opened with xal_open()
+ *
+ * @return a boolean value, indicating whether the representation is unsafe to read.
+ */
+bool
+xal_is_stale(struct xal *xal);
 
 /**
  * Returns the current value of the sequence lock.

@@ -290,7 +290,7 @@ _walk(struct xal *xal, struct xal_inode *inode, xal_walk_cb cb_func, void *cb_da
 {
 	int err;
 
-	if (atomic_load(xal->dirty)) {
+	if (xal_is_stale(xal)) {
 		XAL_DEBUG("FAILED: File system has changed");
 		return -ESTALE;
 	}
@@ -344,6 +344,12 @@ bool
 xal_is_dirty(struct xal *xal)
 {
 	return atomic_load(xal->dirty);
+}
+
+bool
+xal_is_stale(struct xal *xal)
+{
+	return atomic_load(xal->dirty) || (atomic_load(xal->seq_lock) & 1);
 }
 
 int
@@ -409,7 +415,7 @@ xal_from_shm(const char *shm_name, struct xal **out)
 	xal->seq_lock = &state->seq_lock;
 	xal->sb = state->sb;
 
-	if (atomic_load(xal->dirty)) {
+	if (xal_is_stale(xal)) {
 		err = -ESTALE;
 		goto unmap_state;
 	}
@@ -674,7 +680,7 @@ xal_get_inode(struct xal *xal, char *path, struct xal_inode **inode)
 		return -EINVAL;
 	}
 
-	if (atomic_load(xal->dirty)) {
+	if (xal_is_stale(xal)) {
 		XAL_DEBUG("FAILED: File system has changed");
 		return -ESTALE;
 	}

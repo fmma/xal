@@ -1127,7 +1127,7 @@ xal_build_lookup_hashmap(struct xal *xal)
 		return -EINVAL;
 	}
 
-	if (atomic_load(xal->dirty)) {
+	if (xal_is_stale(xal)) {
 		XAL_DEBUG("FAILED: File system has changed");
 		return -ESTALE;
 	}
