@@ -1071,8 +1071,6 @@ xal_be_fiemap_index(struct xal *xal)
 		XAL_DEBUG("INFO: reflink snapshot complete; clones under dir(%s)", be->reflink->dir);
 	}
 
-	atomic_store(xal->dirty, false);
-
 exit:
 	atomic_fetch_add(xal->seq_lock, 1);
 

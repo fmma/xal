@@ -217,6 +217,18 @@ bool
 xal_is_stale(struct xal *xal);
 
 /**
+ * Mark the xal representation as dirty.
+ *
+ * Forces the dirty flag without waiting for the filesystem watcher, so a caller
+ * that just changed the filesystem (e.g. an allocating write) can guarantee the
+ * next extent resolution sees it as stale and re-indexes. Idempotent.
+ *
+ * @param xal The xal struct obtained when opened with xal_open()
+ */
+void
+xal_mark_dirty(struct xal *xal);
+
+/**
  * Returns the current value of the sequence lock.
  * 
  * An uneven number indicates the struct is being modified and is not safe to read. An even number
@@ -291,8 +303,11 @@ xal_index(struct xal *xal);
  *
  * @param xal     The xal struct that became dirty.
  * @param cb_args The opaque pointer passed to xal_watch_filesystem().
+ *
+ * @return On success, 0 is returned. On error, non-zero; the xal struct is left dirty and the
+ * watch thread stops.
  */
-typedef void (*xal_dirty_cb)(struct xal *xal, void *cb_args);
+typedef int (*xal_dirty_cb)(struct xal *xal, void *cb_args);
 
 /**
  * Start a background thread listening to inotify events of changes to the file system on the
@@ -306,7 +321,7 @@ typedef void (*xal_dirty_cb)(struct xal *xal, void *cb_args);
  * If these assumptions do not hold, this will result in an error.
  *
  * @param xal     The xal struct obtained when opened with xal_open().
- * @param cb      Optional callback invoked when xal becomes dirty. May be NULL.
+ * @param cb      Callback invoked when xal becomes dirty. Must not be NULL.
  * @param cb_args Opaque pointer forwarded to cb. May be NULL.
  *
  * @returns On success, 0 is returned. On error, negative errno is returned to indicate the error.

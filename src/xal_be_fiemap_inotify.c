@@ -5,7 +5,6 @@
 #include <khash.h>
 #include <libxal.h>
 #include <linux/fs.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -336,6 +335,14 @@ background_thread_start(void *arg)
 
 	while (!atomic_load(&be->inotify->stop)) {
 		if (atomic_load(xal->dirty)) {
+			/* Clear before the cb so a mark landing during it survives. */
+			atomic_store(xal->dirty, false);
+			err = be->inotify->cb(xal, be->inotify->cb_args);
+			if (err) {
+				atomic_store(xal->dirty, true);
+				XAL_DEBUG("FAILED: dirty callback, exit thread; err(%d)", err);
+				goto exit_thread;
+			}
 			continue;
 		}
 
@@ -348,9 +355,6 @@ background_thread_start(void *arg)
 		if (err) {
 			XAL_DEBUG("INFO: Found breaking changes, setting xal->dirty to true");
 			atomic_store(xal->dirty, true);
-			if (be->inotify->cb) {
-				be->inotify->cb(xal, be->inotify->cb_args);
-			}
 		}
 
 	}
@@ -373,6 +377,11 @@ xal_watch_filesystem(struct xal *xal, xal_dirty_cb cb, void *cb_args)
 
 	if (!xal) {
 		XAL_DEBUG("FAILED: no xal given");
+		return -EINVAL;
+	}
+
+	if (!cb) {
+		XAL_DEBUG("FAILED: no dirty callback given");
 		return -EINVAL;
 	}
 
