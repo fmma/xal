@@ -545,6 +545,9 @@ xal_dinodes_retrieve(struct xal *xal)
 /**
  * Decodes the XFS Extent information in l0 and l1 into the given 'extent' structure
  *
+ * The record is the on-disk xfs_bmbt_rec: l0:63 is the extent flag (unwritten), l0:9-62 the
+ * start offset, l0:0-8 and l1:21-63 the start block, l1:0-20 the block count.
+ *
  * @param l0 First 64bits; little-endian
  * @param l1 Last 64bits; little-endian
  */
@@ -560,7 +563,8 @@ decode_xfs_extent(uint64_t l0, uint64_t l1, struct xal_extent *extent)
 	// Extract block count (l1:0-20)
 	extent->nblocks = l1 & 0x1FFFFF;
 
-	extent->flag = l1 >> 63;
+	// Extract the extent flag (l0:63): set when the extent is unwritten
+	extent->flag = (l0 >> 63) ? XAL_EXTENT_UNWRITTEN : 0;
 }
 
 /**

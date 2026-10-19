@@ -1002,6 +1002,37 @@ read_fiemap(int fd, struct fiemap **fiemap_ptr)
 	return 0;
 }
 
+/**
+ * Map the FIEMAP extent flags onto the bits of xal_extent.flag
+ *
+ * @return On success, 0 is returned. -ENOSYS is returned for an extent state XFS does not
+ * produce, which the index cannot represent.
+ */
+static int
+fiemap_extent_flag(uint32_t fe_flags, uint8_t *flag)
+{
+	const uint32_t unsupported = FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_ENCODED |
+				     FIEMAP_EXTENT_DATA_ENCRYPTED | FIEMAP_EXTENT_NOT_ALIGNED |
+				     FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_DATA_TAIL;
+
+	if (fe_flags & unsupported) {
+		return -ENOSYS;
+	}
+
+	*flag = 0;
+	if (fe_flags & FIEMAP_EXTENT_UNWRITTEN) {
+		*flag |= XAL_EXTENT_UNWRITTEN;
+	}
+	if (fe_flags & FIEMAP_EXTENT_SHARED) {
+		*flag |= XAL_EXTENT_SHARED;
+	}
+	if (fe_flags & FIEMAP_EXTENT_DELALLOC) {
+		*flag |= XAL_EXTENT_DELALLOC;
+	}
+
+	return 0;
+}
+
 int
 xal_be_fiemap_process_inode_file(struct xal *xal, char *path, struct xal_inode *inode)
 {
@@ -1076,7 +1107,13 @@ xal_be_fiemap_process_inode_file(struct xal *xal, char *path, struct xal_inode *
 			extent->start_offset = fiemap->fm_extents[i].fe_logical / xal->sb.blocksize;
 			extent->start_block  = fiemap->fm_extents[i].fe_physical / xal->sb.blocksize;
 			extent->nblocks      = fiemap->fm_extents[i].fe_length / xal->sb.blocksize;
-			extent->flag         = fiemap->fm_extents[i].fe_flags;
+
+			err = fiemap_extent_flag(fiemap->fm_extents[i].fe_flags, &extent->flag);
+			if (err) {
+				XAL_DEBUG("FAILED: unsupported extent state fe_flags(0x%x) in %s",
+					  fiemap->fm_extents[i].fe_flags, path);
+				goto failed;
+			}
 		}
 	}
 

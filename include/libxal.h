@@ -65,11 +65,28 @@ struct xal_opts {
 	const char *subtree; ///< FIEMAP backend only: absolute path at or under the mountpoint to scope the index to. Only files under it are indexed (and, in XAL_WATCHMODE_REFLINK_SNAPSHOT, reflinked). NULL/empty indexes the whole mount. Ignored by the XFS backend.
 };
 
+/**
+ * Bits of xal_extent.flag, with the same meaning from both backends. An extent with none of
+ * them set holds the file's data in its blocks, readable raw from the device. UNWRITTEN is
+ * allocated but was never written: the filesystem reads it as zeros while the device holds
+ * whatever the blocks held before. SHARED has its blocks shared with another file (reflink),
+ * so a raw write would change that file too. DELALLOC has no blocks yet, the data is still in
+ * the page cache, and start_block means nothing. The XFS backend reports UNWRITTEN only; the
+ * other two exist only on a mounted filesystem. Extent states XFS never produces (inline,
+ * encoded, encrypted, tail-packed, unaligned, unknown) make the FIEMAP backend fail the
+ * index with -ENOSYS.
+ */
+enum xal_extent_flag {
+	XAL_EXTENT_UNWRITTEN = 1 << 0,
+	XAL_EXTENT_SHARED = 1 << 1,
+	XAL_EXTENT_DELALLOC = 1 << 2,
+};
+
 struct xal_extent {
 	uint64_t start_offset;
 	uint64_t start_block;
 	uint64_t nblocks;
-	uint8_t flag;
+	uint8_t flag; ///< Bits from enum xal_extent_flag
 } __attribute__((packed));
 
 int
