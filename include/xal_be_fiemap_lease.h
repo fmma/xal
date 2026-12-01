@@ -68,7 +68,8 @@ struct xal_lease_set {
 	struct xal_lease_stats stats;
 	struct xal_lease_set *next; ///< In the process-wide list of sets
 	uint32_t fiemap_batch;	    ///< xal_opts.lease_fiemap_batch, or XAL_FIEMAP_BATCH for 0
-	bool recheck;		    ///< !xal_opts.lease_no_recheck
+	bool recheck;		    ///< Neither xal_opts.lease_no_recheck nor lease_layout
+	int layout_dev;		    ///< The layout_lease device with xal_opts.lease_layout, else -1
 
 	// Of a handle without an index, whose inodes xal_extents_attach_fd() makes
 	struct xal_pool entry_pool; ///< Holds entries, so that they grow in place under the readers

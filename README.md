@@ -228,6 +228,28 @@ clock tick as the mapping; and an `O_DIRECT` write still in flight while the
 file is mapped, which the release's FIEMAP finds unless
 `xal_opts.lease_no_recheck` is set.
 
+With `xal_opts.lease_layout` xal works as a pNFS block server does for a
+client that goes to the device itself: it takes a layout lease on the file
+and then asks the file system for the map. No kernel gives user space either
+call, so both go through the `layout_lease` module of
+`experimental/layout_lease`, and `xal_open()` fails with `-ENOENT` when the
+module is not loaded. XFS breaks a layout lease where the file's extents may
+change: at a write, a truncate, an `fallocate()` or a reflink through the
+kernel, whoever makes it, and not at an `open()`. So a file that is open for
+writing elsewhere gets a lease, the lease is a read lease whatever the
+descriptor is open for, and a writer waits at its `write()`, not at its
+`open()`. The map call replaces FIEMAP when the file is mapped: it locks other
+I/O out and waits for the I/O in flight first, which a writer that has the
+file open makes necessary. XFS gives no map of a file that shares blocks or
+is on a realtime device, and `xal_extents_acquire()` and
+`xal_extents_attach_fd()` then fail with `-ENXIO`. A map read under the lease
+holds until the lease is broken, so a release never maps the file again:
+`xal_opts.lease_no_recheck` has nothing to leave out. The holder's own write
+through the kernel breaks the lease as well: a thread that writes while it
+holds the extents waits for its own release, up to lease-break-time.
+`experimental/layout_lease/README.md` has what the lease covers, and the
+kernel option it needs.
+
 It does not support `shm_name`. See `xal_extents_acquire()`,
 `xal_extents_release()` and `xal_extents_attach_fd()` in `include/libxal.h`.
 

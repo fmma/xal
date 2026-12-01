@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <khash.h>
+#include <layout_lease.h>
 #include <libxal.h>
 #include <limits.h>
 #include <linux/fiemap.h>
@@ -163,6 +164,11 @@ lease_atfork_child(void)
 			close(e->fd);
 			e->fd = -1;
 		}
+		/* The parent's open of the device keeps its layout leases */
+		if (ls->layout_dev >= 0) {
+			close(ls->layout_dev);
+			ls->layout_dev = -1;
+		}
 		/* The caller's descriptors are the caller's to close */
 		for (uint32_t i = 0; i < ls->nattached; ++i) {
 			ls->entries[ls->attached[i]].fd = -1;
@@ -199,22 +205,33 @@ struct ext_vec {
 	uint32_t cap;
 };
 
-static int
-ext_vec_push(struct ext_vec *vec, const struct fiemap_extent *fe, uint32_t blocksize)
+/* The next free extent of vec, counted in; NULL when out of memory */
+static struct xal_extent *
+ext_vec_next(struct ext_vec *vec)
 {
 	if (vec->n == vec->cap) {
 		uint32_t cap = vec->cap ? vec->cap * 2 : 16;
 		struct xal_extent *v = realloc(vec->v, cap * sizeof(*v));
 
 		if (!v) {
-			return -ENOMEM;
+			return NULL;
 		}
 		vec->v = v;
 		vec->cap = cap;
 	}
 
-	fiemap_extent_to_xal(fe, blocksize, &vec->v[vec->n]);
-	vec->n++;
+	return &vec->v[vec->n++];
+}
+
+static int
+ext_vec_push(struct ext_vec *vec, const struct fiemap_extent *fe, uint32_t blocksize)
+{
+	struct xal_extent *extent = ext_vec_next(vec);
+
+	if (!extent) {
+		return -ENOMEM;
+	}
+	fiemap_extent_to_xal(fe, blocksize, extent);
 
 	return 0;
 }
@@ -245,11 +262,40 @@ ext_join(struct xal_extent *v, uint32_t n)
 	return out;
 }
 
-static void
-lease_close(int fd)
+/* Takes or releases the lease on fd, of the kind the set holds; 0, or -1 with errno */
+static int
+lease_set_type(struct xal_lease_set *ls, int fd, int type)
 {
-	if (fcntl(fd, F_SETLEASE, F_UNLCK)) {
-		XAL_DEBUG("FAILED: F_SETLEASE(F_UNLCK); errno(%d)", errno);
+	struct layout_lease_arg arg = {.fd = fd, .type = type};
+
+	if (ls->layout_dev < 0) {
+		return fcntl(fd, F_SETLEASE, type);
+	}
+
+	return ioctl(ls->layout_dev, LAYOUT_LEASE_IOC_SET, &arg);
+}
+
+/* The type of the lease on fd, or F_UNLCK from its break on. F_GETLEASE sees no layout lease. */
+static int
+lease_get_type(struct xal_lease_set *ls, int fd)
+{
+	struct layout_lease_arg arg = {.fd = fd, .type = F_UNLCK};
+
+	if (ls->layout_dev < 0) {
+		return fcntl(fd, F_GETLEASE);
+	}
+	if (ioctl(ls->layout_dev, LAYOUT_LEASE_IOC_GET, &arg)) {
+		return F_UNLCK;
+	}
+
+	return arg.type;
+}
+
+static void
+lease_close(struct xal_lease_set *ls, int fd)
+{
+	if (lease_set_type(ls, fd, F_UNLCK)) {
+		XAL_DEBUG("FAILED: lease_set_type(F_UNLCK); errno(%d)", errno);
 	}
 	close(fd);
 }
@@ -277,8 +323,8 @@ lease_drop(struct xal_lease_set *ls, struct xal_lease_entry *e)
 
 	if (e->fd == e->ufd) {
 		/* The caller's descriptor stays open; only the lease goes */
-		if (fcntl(e->fd, F_SETLEASE, F_UNLCK)) {
-			XAL_DEBUG("FAILED: F_SETLEASE(F_UNLCK); errno(%d)", errno);
+		if (lease_set_type(ls, e->fd, F_UNLCK)) {
+			XAL_DEBUG("FAILED: lease_set_type(F_UNLCK); errno(%d)", errno);
 		}
 		list = ls->attached;
 		n = &ls->nattached;
@@ -295,7 +341,7 @@ lease_drop(struct xal_lease_set *ls, struct xal_lease_entry *e)
 		if (ls->ndead < ls->dead_cap) {
 			ls->dead[ls->ndead++] = e->fd;
 		} else {
-			lease_close(e->fd);
+			lease_close(ls, e->fd);
 		}
 		list = ls->held;
 		n = &ls->nheld;
@@ -321,7 +367,7 @@ lease_unlock(struct xal_lease_set *ls)
 	pthread_mutex_unlock(&ls->lock);
 
 	for (uint32_t i = 0; i < ndead; ++i) {
-		lease_close(dead[i]);
+		lease_close(ls, dead[i]);
 	}
 	free(dead);
 }
@@ -420,7 +466,7 @@ lease_break(struct xal_lease_set *ls, int fd, uint64_t expire_ns)
 	pthread_mutex_lock(&ls->lock);
 	it = kh_get(fd_to_idx, ls->fd_map, fd);
 	found = it != kh_end(ls->fd_map);
-	if (found && fcntl(fd, F_GETLEASE) != ls->entries[kh_val(ls->fd_map, it)].ltype) {
+	if (found && lease_get_type(ls, fd) != ls->entries[kh_val(ls->fd_map, it)].ltype) {
 		ls->stats.breaks++;
 		lease_revoke(ls, kh_val(ls->fd_map, it), expire_ns);
 	}
@@ -446,7 +492,7 @@ lease_rescan(struct xal_lease_set *ls, uint64_t expire_ns)
 
 			/* A lease being broken reports the type it is breaking to, not its own */
 			if (atomic_load(&e->state) == XAL_LEASE_VALID &&
-			    fcntl(e->fd, F_GETLEASE) != e->ltype) {
+			    lease_get_type(ls, e->fd) != e->ltype) {
 				lease_revoke(ls, idx, expire_ns);
 			}
 		}
@@ -664,6 +710,81 @@ map_fiemap(int fd, uint64_t size, uint32_t blocksize, uint32_t batch, bool sync,
 	return err;
 }
 
+/*
+ * The extents of the file from the map call of the layout_lease module, under the lease taken on
+ * fd. Unlike FIEMAP the call locks other I/O out and waits for the I/O in flight, which may still
+ * change the size of the file: so the size is read after it, into *size, and the extents are cut
+ * there as map_fiemap() cuts them. Holes are left out, as FIEMAP leaves them out.
+ */
+static int
+map_layout(struct xal_lease_set *ls, int fd, uint64_t *size, struct ext_vec *vec)
+{
+	uint32_t blocksize = ls->xal->sb.blocksize;
+	uint64_t end = INT64_MAX / blocksize * blocksize, pos = 0, eof;
+	struct layout_lease_map arg = {.fd = fd, .count = ls->fiemap_batch};
+	struct layout_lease_extent *ext;
+	struct stat st;
+	int err = 0;
+
+	ext = malloc((size_t)arg.count * sizeof(*ext));
+	if (!ext) {
+		return -ENOMEM;
+	}
+	arg.extents = (uintptr_t)ext;
+
+	while (pos < end && !err) {
+		arg.offset = pos;
+		arg.length = end - pos;
+		arg.count = ls->fiemap_batch;
+		if (ioctl(ls->layout_dev, LAYOUT_LEASE_IOC_MAP, &arg)) {
+			err = -errno;
+			break;
+		}
+		if (!arg.count) {
+			err = -EIO;
+			break;
+		}
+
+		for (uint32_t i = 0; i < arg.count && !err; ++i) {
+			struct xal_extent *extent;
+
+			pos = ext[i].offset + ext[i].length;
+			if (ext[i].type == LAYOUT_LEASE_EXTENT_HOLE) {
+				continue;
+			}
+			extent = ext_vec_next(vec);
+			if (!extent) {
+				err = -ENOMEM;
+				break;
+			}
+			extent->start_offset = ext[i].offset / blocksize;
+			extent->start_block = ext[i].addr / blocksize;
+			extent->nblocks = ext[i].length / blocksize;
+			extent->flag =
+			    ext[i].type == LAYOUT_LEASE_EXTENT_UNWRITTEN ? XAL_EXTENT_UNWRITTEN : 0;
+		}
+	}
+	free(ext);
+
+	if (!err && fstat(fd, &st)) {
+		err = -errno;
+	}
+	if (err) {
+		return err;
+	}
+
+	*size = st.st_size;
+	eof = (*size + blocksize - 1) / blocksize;
+	while (vec->n && vec->v[vec->n - 1].start_offset >= eof) {
+		vec->n--;
+	}
+	if (vec->n && vec->v[vec->n - 1].start_offset + vec->v[vec->n - 1].nblocks > eof) {
+		vec->v[vec->n - 1].nblocks = eof - vec->v[vec->n - 1].start_offset;
+	}
+
+	return 0;
+}
+
 /* Opens the file read-only by its path, for a lease on a descriptor of xal's; fd or -errno */
 static int
 lease_open_path(struct xal_lease_set *ls, struct xal_inode *inode)
@@ -735,6 +856,7 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 	bool attached = e->ufd >= 0;
 	struct ext_vec vec = {0};
 	struct stat st;
+	uint64_t fsize;
 	khiter_t it;
 	int fd, ret, err;
 
@@ -765,7 +887,7 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 		err = -errno;
 		goto failed;
 	}
-	if (fcntl(fd, F_SETLEASE, e->ltype)) {
+	if (lease_set_type(ls, fd, e->ltype)) {
 		err = -errno;
 		if (err == -EAGAIN) {
 			pthread_mutex_lock(&ls->lock);
@@ -789,8 +911,13 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 		goto failed_unlock;
 	}
 	e->ctime = st.st_ctim;
+	fsize = st.st_size;
 
-	err = map_fiemap(fd, st.st_size, ls->xal->sb.blocksize, ls->fiemap_batch, true, &vec);
+	if (ls->layout_dev >= 0) {
+		err = map_layout(ls, fd, &fsize, &vec);
+	} else {
+		err = map_fiemap(fd, fsize, ls->xal->sb.blocksize, ls->fiemap_batch, true, &vec);
+	}
 	if (err) {
 		goto failed_unlock;
 	}
@@ -857,7 +984,7 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 	 * out while mapping is gone; F_GETLEASE then shows another type than the one taken. A later
 	 * break finds the fd once ls->lock is released.
 	 */
-	if (fcntl(fd, F_GETLEASE) != e->ltype) {
+	if (lease_get_type(ls, fd) != e->ltype) {
 		kh_del(fd_to_idx, ls->fd_map, it);
 		lease_unlock(ls);
 		err = -EAGAIN;
@@ -869,7 +996,7 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 	}
 	inode->content.extents.extent_idx = extent_idx;
 	inode->content.extents.count = vec.n;
-	inode->size = st.st_size;
+	inode->size = fsize;
 
 	e->fd = fd;
 	e->slot = *n;
@@ -886,7 +1013,7 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 	return 0;
 
 failed_unlock:
-	fcntl(fd, F_SETLEASE, F_UNLCK);
+	lease_set_type(ls, fd, F_UNLCK);
 failed:
 	free(vec.v);
 	if (attached) {
@@ -1289,7 +1416,8 @@ lease_attach(struct xal *xal, struct xal_inode *inode, int fd)
 	lease_drop(ls, e);
 	xal_inode_at(xal, idx)->content.extents.count = 0;
 	e->ufd = fd;
-	e->ltype = (flags & O_ACCMODE) == O_RDONLY ? F_RDLCK : F_WRLCK;
+	/* A layout lease has one type, and the holder's own write breaks it */
+	e->ltype = (flags & O_ACCMODE) == O_RDONLY || ls->layout_dev >= 0 ? F_RDLCK : F_WRLCK;
 	lease_unlock(ls);
 
 	err = lease_and_map(ls, inode, idx);
@@ -1636,8 +1764,10 @@ xal_be_fiemap_lease_init(struct xal *xal, const char *mountpoint, const struct x
 	}
 	ls->xal = xal;
 	ls->dev = st.st_dev;
+	ls->layout_dev = -1;
 	ls->generation = lease_generation;
-	ls->recheck = !opts->lease_no_recheck;
+	/* A layout holds until its lease is broken: nothing to map again */
+	ls->recheck = !opts->lease_no_recheck && !opts->lease_layout;
 	ls->fiemap_batch = opts->lease_fiemap_batch ? opts->lease_fiemap_batch : XAL_FIEMAP_BATCH;
 	lease_break_time();
 	ls->max_held = opts->lease_max;
@@ -1655,6 +1785,15 @@ xal_be_fiemap_lease_init(struct xal *xal, const char *mountpoint, const struct x
 	if (!ls->fd_map || !ls->ufd_map) {
 		err = -ENOMEM;
 		goto failed;
+	}
+
+	if (opts->lease_layout) {
+		ls->layout_dev = open(LAYOUT_LEASE_DEV, O_RDWR | O_CLOEXEC);
+		if (ls->layout_dev < 0) {
+			err = -errno;
+			XAL_DEBUG("FAILED: open(%s); errno(%d)", LAYOUT_LEASE_DEV, errno);
+			goto failed;
+		}
 	}
 
 	err = lease_proc_register(ls);
@@ -1675,6 +1814,9 @@ failed:
 	}
 	if (ls->ufd_map) {
 		kh_destroy(fd_to_idx, ls->ufd_map);
+	}
+	if (ls->layout_dev >= 0) {
+		close(ls->layout_dev);
 	}
 	pthread_mutex_destroy(&ls->lock);
 	free(ls);
@@ -1706,6 +1848,9 @@ xal_be_fiemap_lease_close(struct xal *xal)
 	}
 	free(ls->held);
 	free(ls->attached);
+	if (ls->layout_dev >= 0) {
+		close(ls->layout_dev);
+	}
 	pthread_mutex_destroy(&ls->lock);
 	free(ls);
 	be->lease = NULL;

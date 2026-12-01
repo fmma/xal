@@ -28,6 +28,7 @@ XAL_EXTENT_SHARED = 0x2  # enum xal_extent_flag
 FMR_OWN_FREE = "special_0:1"
 EINVAL = 22
 EXDEV = 18
+ENXIO = 6
 ENOLCK = 37
 ENOTSUP = 95
 ESTALE = 116
@@ -986,3 +987,140 @@ def test_lease_attach_without_index_refused_in_forked_child(cijoe):
     assert "PARENT_LEASE=1" in out, f"the child's close released the parent's lease:\n{out}"
 
     cijoe.run(f"rm -f {path}")
+
+
+@pytest.fixture
+def layout_lease(cijoe):
+    """For tests of xal_opts.lease_layout. They need the layout_lease module of
+    experimental/layout_lease loaded, on a kernel whose XFS breaks a layout lease at a write."""
+
+    err, _ = cijoe.run("test -c /dev/layout_lease")
+    if err:
+        pytest.skip("the layout_lease module is not loaded")
+    config = _capture(
+        cijoe,
+        "sh -c 'zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)' "
+        "| grep EXPORTFS_BLOCK_OPS",
+    )
+    if config and config != "CONFIG_EXPORTFS_BLOCK_OPS=y":
+        pytest.skip(f"XFS breaks no layout lease at a write on this kernel: {config}")
+
+
+def test_lease_layout_writer_waits_for_reader(cijoe, layout_lease):
+    """Under a layout lease the writer's open() goes through and its write() waits."""
+
+    _writer_waits_for_reader(cijoe, "xal_lease_layout_fence", "--layout")
+
+
+def test_lease_layout_attach_writer_waits_for_reader(cijoe, layout_lease):
+    _writer_waits_for_reader(cijoe, "xal_lease_layout_attach", "--layout --attach")
+
+
+def test_lease_layout_taken_while_open_elsewhere(cijoe, layout_lease):
+    """An open() breaks no layout lease, so one is taken on a file that is open for writing
+    elsewhere, also on a descriptor open for writing, where it is a read lease."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_shared"
+    _fill(cijoe, path, "A", 4096)
+
+    fifo = _artifacts(cijoe) / "lease_layout_shared.fifo"
+    cijoe.run(f"rm -f {fifo}")
+    cijoe.run(f"mkfifo {fifo}")
+    holder = _background(
+        cijoe,
+        "lease_layout_holder",
+        f"exec 3>>{path}\necho opened\nread line < {fifo}\necho closed\n",
+    )
+    _wait_for(holder, re.compile("opened"), 10)
+
+    hold = f"sudo xal_lease_hold --layout {dev_path} {mountpoint} {path} --probe"
+    out = _capture(cijoe, hold)
+    assert "ACQUIRE err=0" in out, f"no layout lease on a file open for writing:\n{out}"
+
+    out = _capture(cijoe, hold.replace("--layout", "--layout --attach-rw"))
+    # Not lease=<type>: the helper prints F_GETLEASE, which sees a layout lease up to Linux 6.18
+    assert "ATTACH err=0" in out, f"attach of a descriptor open for writing:\n{out}"
+    assert "ACQUIRE err=0" in out, out
+
+    cijoe.run(f"sh -c 'echo done > {fifo}'")
+    _wait_for(holder, re.compile("closed"), 10)
+
+    cijoe.run(f"rm -f {path} {fifo}")
+
+
+def test_lease_layout_release_maps_nothing_again(cijoe, layout_lease):
+    """A release under a layout lease does not map the file again, lease_no_recheck or not. A
+    store through a shared mapping into a hole shows it: it breaks no layout lease and gives the
+    file a block its map lacks, and the release still returns 0."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_release"
+    _fill(cijoe, path, "A", 4096, sync=False)
+    cijoe.run(f"truncate -s 8192 {path}")
+    cijoe.run("sync")
+
+    pid, byte, log = _start_hold(cijoe, dev_path, mountpoint, path, "--layout")
+    try:
+        store = "-c 'mmap -rw 0 8192' -c 'mwrite -S 0x42 4096 4096' -c 'msync -s'"
+        cijoe.run(f"sudo xfs_io {store} {path}")
+        sectors = int(_capture(cijoe, f"stat -c %b {path}"))
+        assert sectors > 8, f"the store gave the file no block: {sectors} sectors"
+
+        cijoe.run(f"sudo kill -USR1 {pid}")
+        err = int(_wait_for(log, RELEASED_RE, 10).group(1))
+        assert err == 0, f"release returned {err} under a layout lease"
+        m = _wait_for(log, REACQUIRED_RE, 30)
+        assert int(m.group(1)) == byte, "the next acquire did not hand out the extents it had"
+    finally:
+        _stop_hold(cijoe, pid)
+
+    cijoe.run(f"rm -f {path}")
+
+
+def test_lease_layout_own_write_waits_for_own_reader(cijoe, layout_lease, lease_break_time):
+    """The holder's own write breaks a layout lease, as any write does. A holder that writes
+    while it has the extents acquired so waits for itself, until lease-break-time lets the write
+    through, and its release then says the extents are stale."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_own"
+    _fill(cijoe, path, "A", 4096)
+
+    cijoe.run("sudo sysctl -qw fs.lease-break-time=2")
+    start = time.monotonic()
+    pid, _, log = _start_hold(
+        cijoe, dev_path, mountpoint, path, "--layout --attach-rw --write-own"
+    )
+    try:
+        waited = time.monotonic() - start
+        text = log.read_text()
+        assert "WROTE err=0" in text and "byte=W" in text, text
+        assert waited >= 1.5, f"the write took {waited:.1f} s with a lease-break-time of 2 s"
+
+        cijoe.run(f"sudo kill -USR1 {pid}")
+        err = int(_wait_for(log, RELEASED_RE, 10).group(1))
+        assert err == -ESTALE, f"release returned {err} after the holder's own write"
+        m = _wait_for(log, REACQUIRED_RE, 30)
+        assert _raw(cijoe, dev_path, int(m.group(1)), 1) == "W", "remapped extent lacks the write"
+    finally:
+        _stop_hold(cijoe, pid)
+
+    cijoe.run(f"rm -f {path}")
+
+
+def test_lease_layout_refuses_shared_blocks(cijoe, layout_lease):
+    """XFS gives no layout map of a file that shares blocks: a write to it moves its data to new
+    blocks, with the write already past its break. xal so hands out no extents of such a file."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_cloned"
+    clone = f"{path}.clone"
+    _fill(cijoe, path, "A", 4096)
+    cijoe.run(f"cp --reflink=always {path} {clone}")
+    cijoe.run("sync")
+
+    out = _capture(cijoe, f"sudo xal_lease_hold --layout {dev_path} {mountpoint} {path} --probe")
+    assert f"ACQUIRE err=-{ENXIO}" in out, f"extents of a file with shared blocks:\n{out}"
+
+    cijoe.run(f"rm -f {path} {clone}")

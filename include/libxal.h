@@ -114,7 +114,7 @@ struct xal_opts {
 	/** XAL_WATCHMODE_READ_LEASE only: if non-zero, xal_extents_release() does not map the file
 	 *  again with FIEMAP, and so misses the changes that break no lease; xal_extents_acquire()
 	 *  then hands out the old extents until the lease is broken or dropped. See
-	 *  xal_extents_release(). */
+	 *  xal_extents_release(). Without effect with lease_layout, which never maps again. */
 	int lease_no_recheck;
 
 	/** XAL_WATCHMODE_READ_LEASE only: how many files to keep under a lease. Past it, xal drops
@@ -129,6 +129,17 @@ struct xal_opts {
 	 *  Each call allocates a buffer of 56 bytes per extent. 0 for 256. xal_open() fails with
 	 *  -EINVAL above UINT_MAX / sizeof(struct fiemap_extent), which FIEMAP refuses. */
 	uint32_t lease_fiemap_batch;
+
+	/** XAL_WATCHMODE_READ_LEASE only: if non-zero, every lease is a layout lease and a file is
+	 *  mapped with the map call of a pNFS block server, not FIEMAP, both through the
+	 *  layout_lease module of experimental/layout_lease, which has to be loaded. XFS breaks the
+	 *  lease where a file's extents may change: at a write, truncate, fallocate or reflink
+	 *  through the kernel, the holder's own included, and not at an open(). It is a read lease
+	 *  whatever the descriptor is open for, and a file open for writing elsewhere gets one too.
+	 *  A file that shares blocks or is on a realtime device gets no map: -ENXIO. The map holds
+	 *  until the lease is broken, so xal_extents_release() never maps the file again, whatever
+	 *  lease_no_recheck is. */
+	int lease_layout;
 };
 
 /**
@@ -776,7 +787,8 @@ xal_extents_acquire(struct xal *xal, struct xal_inode *inode, struct xal_extents
  * the block device, and a break that xal's thread has not taken yet; when
  * /proc/thread-self/fdinfo cannot be read, as without /proc, one taken more than 250 ms
  * after the kernel issued it, with lease-break-time as last read, 45 s if never. In other watch
- * modes this does nothing.
+ * modes this does nothing. With xal_opts.lease_layout the file is never mapped again: its map
+ * holds until the lease is broken.
  *
  * @param xal The xal struct obtained when opened with xal_open() or xal_open_from_uri()
  * @param inode The inode passed to xal_extents_acquire()

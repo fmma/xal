@@ -7,11 +7,13 @@
  * test check that a writer of <file> waits while the extents are held and that the extents still
  * hold the file's data meanwhile.
  *
- * Usage: xal_lease_hold [--no-recheck] [--max <n>] [--batch <n>] [--exhaust]
+ * Usage: xal_lease_hold [--layout] [--no-recheck] [--max <n>] [--batch <n>] [--exhaust]
  *                       [--attach | --attach-rw [--write-own]] [--map-first] [--hold-open]
  *                       [--no-index [--cycles <n> [--other <file2>]]] [--link <file2>]
  *                       [--probe | --shm | --thread | --fork | --orphan | --idle <file2> |
  *                        --sweep] <dev_uri> <mountpoint> <file>
+ *
+ * --layout sets xal_opts.lease_layout.
  *
  * --no-recheck sets xal_opts.lease_no_recheck, --max xal_opts.lease_max and --batch
  * xal_opts.lease_fiemap_batch. A failed open prints OPEN err=<err>. --attach opens <file>
@@ -644,6 +646,7 @@ main(int argc, char *argv[])
 	    {"orphan", no_argument, NULL, 'o'},
 	    {"idle", required_argument, NULL, 'i'},
 	    {"sweep", no_argument, NULL, 'w'},
+	    {"layout", no_argument, NULL, 'Y'},
 	    {"no-recheck", no_argument, NULL, 'r'},
 	    {"max", required_argument, NULL, 'm'},
 	    {"batch", required_argument, NULL, 'b'}, // xal_opts.lease_fiemap_batch
@@ -670,6 +673,10 @@ main(int argc, char *argv[])
 	/* Line by line, so that a test sees what was printed before a crash */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	while ((c = getopt_long(argc, argv, "", longopts, NULL)) != -1) {
+		if (c == 'Y') {
+			opts.lease_layout = 1;
+			continue;
+		}
 		if (c == 'r') {
 			opts.lease_no_recheck = 1;
 			continue;
@@ -734,7 +741,7 @@ main(int argc, char *argv[])
 	}
 	if (mode == '?' || argc - optind != 3 || (g_write_own && g_attach != O_RDWR)) {
 		fprintf(stderr,
-			"Usage: %s [--no-recheck] [--max <n>] [--batch <n>] [--exhaust] "
+			"Usage: %s [--layout] [--no-recheck] [--max <n>] [--batch <n>] [--exhaust] "
 			"[--attach | --attach-rw [--write-own]] [--map-first] [--hold-open] "
 			"[--no-index [--cycles <n> [--other <file2>]]] [--link <file2>] "
 			"[--probe | --shm | --thread | --fork | --orphan | --idle <file2> | "

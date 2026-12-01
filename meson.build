@@ -48,7 +48,7 @@ sources = files(
   'src/utils.c'
 )
 
-include_dirs = include_directories('include', 'tp')
+include_dirs = include_directories('include', 'tp', 'experimental/layout_lease/module')
 
 conf_data = configuration_data()
 conf_data.set('XAL_DEBUG_ENABLED', get_option('buildtype') == 'debug' and get_option('debug-logging'))
