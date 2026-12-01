@@ -1,0 +1,6 @@
+BasedOnStyle: InheritParentConfig
+ForEachMacros:
+  - list_for_each_entry
+  - hash_for_each_possible
+  - hash_for_each_safe
+SpaceBeforeParens: ControlStatementsExceptControlMacros

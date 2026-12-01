@@ -1,0 +1,10 @@
+# Kernel module build artifacts
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+
+layout_lease/test/layout_lease_test
