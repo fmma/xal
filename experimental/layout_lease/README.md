@@ -16,7 +16,8 @@ blocks on the device itself. The server does three things for that, all in the k
 Only kernel code can take the lease, and nfsd is the one taker. XFS publishes the other two calls
 in its export operations, which is how nfsd, a module itself, reaches them. This module takes the
 lease the way nfsd does and calls the same two functions. xal does the server's part for a caller
-that goes to the device, so `xal_opts.lease_layout` works through this module.
+that goes to the device, so `xal_opts.lease_layout` works through this module:
+`xal_extents_map_write()` is the map for a write and `xal_extents_commit()` the commit.
 
 ## Interface
 

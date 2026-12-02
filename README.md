@@ -247,11 +247,25 @@ holds until the lease is broken, so a release never maps the file again:
 `xal_opts.lease_no_recheck` has nothing to leave out. The holder's own write
 through the kernel breaks the lease as well: a thread that writes while it
 holds the extents waits for its own release, up to lease-break-time.
+
+A holder that writes the device itself keeps the lease. A write to blocks
+that hold the file's data needs no call: the extents it holds name them. For
+any other range of whole blocks, a hole, preallocated blocks or the space
+past the end of the file, `xal_extents_map_write()` has the file system
+allocate what is missing and returns the extents to write, and
+`xal_extents_commit()` then makes the written blocks the file's data and the
+file as long as the write needs. Both wait for the log, so they cost more
+than the acquire of a write in place. The extents xal hands out are behind
+after a commit: the readers that hold them keep them, and the first
+`xal_extents_acquire()` after the last of them has released maps the file
+again, under the same lease. A write that does not cover whole blocks cannot
+be committed and goes through the kernel, which breaks the lease.
 `experimental/layout_lease/README.md` has what the lease covers, and the
 kernel option it needs.
 
 It does not support `shm_name`. See `xal_extents_acquire()`,
-`xal_extents_release()` and `xal_extents_attach_fd()` in `include/libxal.h`.
+`xal_extents_release()`, `xal_extents_attach_fd()`, `xal_extents_map_write()`
+and `xal_extents_commit()` in `include/libxal.h`.
 
 #### File lookup modes
 

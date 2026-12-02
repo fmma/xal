@@ -844,6 +844,47 @@ lease_region_put(struct xal_lease_set *ls, struct xal_inode *inode, struct xal_l
 }
 
 /*
+ * Called with ls->lock held and no reader on the extents of e. Sets *extent_idx to a region that
+ * holds n extents: the one the file has if it is large enough, else another, which the file takes.
+ */
+static int
+lease_region_fit(struct xal_lease_set *ls, struct xal_inode *inode, struct xal_lease_entry *e,
+		 uint32_t n, uint32_t *extent_idx)
+{
+	uint32_t cap = 1;
+	int size, err;
+
+	*extent_idx = inode->content.extents.extent_idx;
+	if (n <= e->extent_cap) {
+		return 0;
+	}
+
+	/* Rounded up, as a file mapped again after an eviction may have grown */
+	while (cap < n) {
+		cap <<= 1;
+	}
+	// Without an index files come and go, and one takes the region another put back
+	if (ls->ino_map) {
+		lease_region_put(ls, inode, e);
+	}
+	size = __builtin_ctz(cap);
+	if (ls->spare[size]) {
+		*extent_idx = ls->spare[size] - 1;
+		ls->spare[size] = xal_extent_at(ls->xal, *extent_idx)->start_offset;
+	} else {
+		err = xal_pool_claim_extents(&ls->xal->extents, cap, extent_idx);
+		if (err) {
+			return err;
+		}
+	}
+	/* Together, so that a mapping failing later leaves the cap with its region */
+	inode->content.extents.extent_idx = *extent_idx;
+	e->extent_cap = cap;
+
+	return 0;
+}
+
+/*
  * Called with the entry in MAPPING, which keeps other callers off it and readers off its extents.
  * Takes ls->lock only to publish, so a slow writeback holds up no lease break.
  */
@@ -940,35 +981,10 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 		*cap = grown_cap;
 	}
 
-	/* No reader is on the old extents, so their region is reused if it is large enough */
-	extent_idx = inode->content.extents.extent_idx;
-	if (vec.n > e->extent_cap) {
-		uint32_t cap = 1;
-		int size;
-
-		/* Rounded up, as a file mapped again after an eviction may have grown */
-		while (cap < vec.n) {
-			cap <<= 1;
-		}
-		// Without an index files come and go, and one takes the region another put back
-		if (ls->ino_map) {
-			lease_region_put(ls, inode, e);
-		}
-		size = __builtin_ctz(cap);
-		if (!ls->spare[size]) {
-			err = xal_pool_claim_extents(&ls->xal->extents, cap, &extent_idx);
-			if (err) {
-				lease_unlock(ls);
-				goto failed_unlock;
-			}
-		}
-		if (ls->spare[size]) {
-			extent_idx = ls->spare[size] - 1;
-			ls->spare[size] = xal_extent_at(ls->xal, extent_idx)->start_offset;
-		}
-		/* Together, so that a mapping failing below leaves the cap with its region */
-		inode->content.extents.extent_idx = extent_idx;
-		e->extent_cap = cap;
+	err = lease_region_fit(ls, inode, e, vec.n, &extent_idx);
+	if (err) {
+		lease_unlock(ls);
+		goto failed_unlock;
 	}
 
 	it = kh_put(fd_to_idx, ls->fd_map, fd, &ret);
@@ -1003,6 +1019,7 @@ lease_and_map(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
 	(*list)[(*n)++] = idx;
 	atomic_store(&e->expire_ns, 0);
 	atomic_store(&e->stale, false);
+	atomic_store(&e->behind, false);
 	ls->stats.mapped++;
 	atomic_store(&e->state, XAL_LEASE_VALID);
 
@@ -1025,6 +1042,74 @@ failed:
 	} else {
 		close(fd);
 	}
+
+	return err;
+}
+
+/*
+ * Maps a file again under the lease it holds, after a commit changed its blocks. Called with the
+ * entry VALID; -EAGAIN while a reader is on the old extents. When the map cannot be read, as while
+ * the lease is being broken, the lease is dropped and the next acquire takes it again.
+ */
+static int
+lease_remap(struct xal_lease_set *ls, struct xal_inode *inode, uint32_t idx)
+{
+	struct xal_lease_entry *e = &ls->entries[idx];
+	int expected = XAL_LEASE_VALID;
+	struct ext_vec vec = {0};
+	uint32_t extent_idx = 0;
+	bool claimed, busy = false;
+	uint64_t fsize = 0;
+	struct stat st;
+	int err;
+
+	/* Under the lock, so that a break finds the entry VALID or, until the publish, MAPPING */
+	pthread_mutex_lock(&ls->lock);
+	claimed = atomic_compare_exchange_strong(&e->state, &expected, XAL_LEASE_MAPPING);
+	/* Pairs with xal_extents_acquire(), as in lease_evict_one() */
+	if (claimed && atomic_load(&e->readers)) {
+		atomic_store(&e->state, XAL_LEASE_VALID);
+		busy = true;
+	}
+	lease_unlock(ls);
+	if (!claimed) {
+		return 0;
+	}
+	if (busy) {
+		return -EAGAIN;
+	}
+
+	err = fstat(e->fd, &st) ? -errno : 0;
+	if (!err) {
+		e->ctime = st.st_ctim;
+		err = map_layout(ls, e->fd, &fsize, &vec);
+	}
+
+	pthread_mutex_lock(&ls->lock);
+	if (!err) {
+		err = lease_region_fit(ls, inode, e, vec.n, &extent_idx);
+	}
+	/* A break that came meanwhile found the entry in MAPPING and left it */
+	if (!err && lease_get_type(ls, e->fd) != e->ltype) {
+		err = -EAGAIN;
+	}
+	if (err) {
+		lease_drop(ls, e);
+		inode->content.extents.count = 0;
+		atomic_store(&e->state, XAL_LEASE_REVOKED);
+		ls->stats.revoked++;
+	} else {
+		if (vec.n) {
+			memcpy(xal_extent_at(ls->xal, extent_idx), vec.v, vec.n * sizeof(*vec.v));
+		}
+		inode->content.extents.count = vec.n;
+		inode->size = fsize;
+		atomic_store(&e->behind, false);
+		ls->stats.mapped++;
+		atomic_store(&e->state, XAL_LEASE_VALID);
+	}
+	lease_unlock(ls);
+	free(vec.v);
 
 	return err;
 }
@@ -1217,7 +1302,7 @@ xal_extents_acquire(struct xal *xal, struct xal_inode *inode, struct xal_extents
 
 		/* Pairs with lease_revoke(), which sets REVOKING, then drops at 0 readers */
 		atomic_fetch_add(&e->readers, 1);
-		if (atomic_load(&e->state) == XAL_LEASE_VALID) {
+		if (atomic_load(&e->state) == XAL_LEASE_VALID && !atomic_load(&e->behind)) {
 			atomic_store(&e->ref, true);
 			*extents = &inode->content.extents;
 			return 0;
@@ -1227,6 +1312,12 @@ xal_extents_acquire(struct xal *xal, struct xal_inode *inode, struct xal_extents
 		state = atomic_load(&e->state);
 		switch (state) {
 		case XAL_LEASE_VALID:
+			if (atomic_load(&e->behind)) {
+				err = lease_remap(ls, inode, idx);
+				if (err) {
+					return err;
+				}
+			}
 			continue;
 		case XAL_LEASE_REVOKING:
 			return -EAGAIN;
@@ -1327,6 +1418,129 @@ lease_entry(struct xal *xal, struct xal_inode *inode, struct xal_lease_set **ls,
 	*err = 0;
 
 	return &(*ls)->entries[*idx];
+}
+
+/* The entry of a file a caller holds under a layout lease on its descriptor; NULL sets *err */
+static struct xal_lease_entry *
+lease_entry_layout(struct xal *xal, struct xal_inode *inode, struct xal_lease_set **ls, int *err)
+{
+	struct xal_lease_entry *e;
+	uint32_t idx;
+
+	e = lease_entry(xal, inode, ls, &idx, err);
+	if (!e) {
+		return NULL;
+	}
+	if ((*ls)->layout_dev < 0 || e->ufd < 0) {
+		*err = -ENOTSUP;
+		return NULL;
+	}
+	if (!atomic_load(&e->readers)) {
+		*err = -EINVAL;
+		return NULL;
+	}
+
+	return e;
+}
+
+int
+xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
+		      struct xal_extent **extents, uint32_t *count)
+{
+	struct layout_lease_map arg = {.flags = LAYOUT_LEASE_MAP_WRITE};
+	struct layout_lease_extent *ext;
+	struct xal_lease_entry *e;
+	struct xal_lease_set *ls;
+	struct ext_vec vec = {0};
+	uint64_t pos = offset, end;
+	uint32_t blocksize;
+	int err;
+
+	e = lease_entry_layout(xal, inode, &ls, &err);
+	if (!e) {
+		return err;
+	}
+	if (!extents || !count || !length || length > UINT64_MAX - offset) {
+		return -EINVAL;
+	}
+	/* Being broken: the breaker waits for this caller's release */
+	if (atomic_load(&e->state) != XAL_LEASE_VALID) {
+		return -EAGAIN;
+	}
+	blocksize = xal->sb.blocksize;
+	end = offset + length;
+
+	ext = malloc((size_t)ls->fiemap_batch * sizeof(*ext));
+	if (!ext) {
+		return -ENOMEM;
+	}
+	arg.fd = e->ufd;
+	arg.extents = (uintptr_t)ext;
+
+	while (pos < end && !err) {
+		arg.offset = pos;
+		arg.length = end - pos;
+		arg.count = ls->fiemap_batch;
+		if (ioctl(ls->layout_dev, LAYOUT_LEASE_IOC_MAP, &arg)) {
+			err = -errno;
+			break;
+		}
+		if (!arg.count) {
+			err = -EIO;
+		}
+
+		for (uint32_t i = 0; i < arg.count && !err; ++i) {
+			struct xal_extent *extent = ext_vec_next(&vec);
+
+			if (!extent) {
+				err = -ENOMEM;
+			} else if (ext[i].type == LAYOUT_LEASE_EXTENT_HOLE) {
+				err = -EIO;
+			} else {
+				pos = ext[i].offset + ext[i].length;
+				extent->start_offset = ext[i].offset / blocksize;
+				extent->start_block = ext[i].addr / blocksize;
+				extent->nblocks = ext[i].length / blocksize;
+				extent->flag = ext[i].type == LAYOUT_LEASE_EXTENT_UNWRITTEN
+						   ? XAL_EXTENT_UNWRITTEN
+						   : 0;
+			}
+		}
+	}
+	free(ext);
+	if (err) {
+		free(vec.v);
+		return err;
+	}
+
+	*extents = vec.v;
+	*count = vec.n;
+
+	return 0;
+}
+
+int
+xal_extents_commit(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
+		   uint64_t size)
+{
+	struct layout_lease_commit arg = {.offset = offset, .length = length, .size = size};
+	struct xal_lease_entry *e;
+	struct xal_lease_set *ls;
+	int err;
+
+	e = lease_entry_layout(xal, inode, &ls, &err);
+	if (!e) {
+		return err;
+	}
+
+	arg.fd = e->ufd;
+	if (ioctl(ls->layout_dev, LAYOUT_LEASE_IOC_COMMIT, &arg)) {
+		return -errno;
+	}
+	/* The readers keep the old extents; the first acquire after the last of them maps again */
+	atomic_store(&e->behind, true);
+
+	return 0;
 }
 
 /* Called with ls->lock held. Forgets the caller's descriptor of e. */

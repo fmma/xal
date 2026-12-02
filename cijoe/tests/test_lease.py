@@ -1109,6 +1109,103 @@ def test_lease_layout_own_write_waits_for_own_reader(cijoe, layout_lease, lease_
     cijoe.run(f"rm -f {path}")
 
 
+COMMIT_STATS_RE = re.compile(r"STATS mapped=(\d+) breaks=(\d+) revoked=(\d+)")
+WEXTENT_RE = re.compile(r"WEXTENT \d+ offset=(\d+) byte=(\d+) bytes=(\d+) flag=0x([0-9a-f]+)")
+EXTENTS_RE = re.compile(r"EXTENT \d+ byte=(\d+) bytes=(\d+) flag=0x([0-9a-f]+)")
+XAL_EXTENT_UNWRITTEN = 0x1  # enum xal_extent_flag
+
+
+def _commit(cijoe, dev_path, mountpoint, path, offset, length) -> str:
+    return _capture(
+        cijoe,
+        f"sudo xal_lease_hold --layout --attach-rw --no-index --commit {offset}:{length} "
+        f"{dev_path} {mountpoint} {path}",
+    )
+
+
+def _commit_keeps_lease(out):
+    """What every write with a map and a commit shows: the lease stays, the extents handed out
+    before the commit are held back from new readers, and the file is mapped once more."""
+
+    for line in ("MAP_WRITE err=0", "DEVICE_WRITE err=0", "COMMIT err=0", "RELEASE err=0"):
+        assert line in out, f"no {line!r}:\n{out}"
+    assert f"ACQUIRE_HELD err=-{EAGAIN}" in out, f"an acquire of extents a commit left behind:\n{out}"
+    assert "ACQUIRE_AGAIN err=0" in out, out
+    m = COMMIT_STATS_RE.search(out)
+    assert m, out
+    assert [int(g) for g in m.groups()] == [1, 0, 0], f"not one map under the same lease:\n{out}"
+
+
+def test_lease_layout_write_past_the_end_keeps_lease(cijoe, layout_lease):
+    """The holder of a layout writes past the end of its file: the map call allocates the blocks,
+    as unwritten, the holder writes them on the device and commits. The file is then that much
+    longer and holds the bytes, and the lease was neither broken nor taken again."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_append"
+    _fill(cijoe, path, "A", 4096)
+
+    out = _commit(cijoe, dev_path, mountpoint, path, 4096, 65536)
+    _commit_keeps_lease(out)
+    wextents = WEXTENT_RE.findall(out)
+    assert wextents, out
+    assert all(int(flag, 16) & XAL_EXTENT_UNWRITTEN for _, _, _, flag in wextents), (
+        f"blocks past the end that are not unwritten:\n{out}"
+    )
+    extents = EXTENTS_RE.findall(out)
+    assert sum(int(nbytes) for _, nbytes, _ in extents) == 4096 + 65536, out
+    assert all(int(flag, 16) == 0 for _, _, flag in extents), f"an extent that is not data:\n{out}"
+
+    assert int(_capture(cijoe, f"stat -c %s {path}")) == 4096 + 65536
+    assert _capture(cijoe, f"tr -d A < {path} | tr -d C | wc -c") == "0"
+    assert _capture(cijoe, f"head -c 4096 {path} | tr -d A | wc -c") == "0"
+    assert _capture(cijoe, f"tail -c 65536 {path} | tr -d C | wc -c") == "0"
+
+    cijoe.run(f"rm -f {path}")
+
+
+def test_lease_layout_write_into_a_hole_keeps_lease(cijoe, layout_lease):
+    """The same inside the file, into a hole and into preallocated blocks: the size stays, and
+    the cached pages of the range, which held zeros, are gone after the commit."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_hole"
+    _fill(cijoe, path, "A", 4096, sync=False)
+    cijoe.run(f"truncate -s {64 * 4096} {path}")
+    cijoe.run(f"fallocate -o {32 * 4096} -l {4 * 4096} {path}")
+    cijoe.run("sync")
+    assert _capture(cijoe, f"tail -c +4097 {path} | tr -d '\\0' | wc -c") == "0"
+
+    for offset in (8 * 4096, 32 * 4096):
+        out = _commit(cijoe, dev_path, mountpoint, path, offset, 4 * 4096)
+        _commit_keeps_lease(out)
+        assert int(_capture(cijoe, f"stat -c %s {path}")) == 64 * 4096
+        got = _capture(cijoe, f"dd if={path} bs=4096 skip={offset // 4096} count=4 status=none")
+        assert got == "C" * (4 * 4096), f"the range at {offset} does not hold the bytes"
+    assert _capture(cijoe, f"tr -d '\\0' < {path} | wc -c") == str(4096 + 2 * 4 * 4096)
+
+    cijoe.run(f"rm -f {path}")
+
+
+def test_lease_layout_commit_takes_whole_blocks(cijoe, layout_lease):
+    """The file system turns whole blocks to written, so a commit of part of a block is refused,
+    and the calls are the holder's of a layout: not without one."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_partial"
+    if int(_capture(cijoe, f"sudo blockdev --getss {dev_path}")) != 512:
+        pytest.skip("the helper writes part of a block on the device, which takes 512-byte sectors")
+    _fill(cijoe, path, "A", 4096)
+
+    out = _commit(cijoe, dev_path, mountpoint, path, 4096, 512)
+    assert "DEVICE_WRITE err=0" in out, out
+    assert f"COMMIT err=-{EINVAL}" in out, f"a commit of part of a block:\n{out}"
+    assert "ACQUIRE_HELD err=0" in out, f"extents held back with nothing committed:\n{out}"
+    assert int(_capture(cijoe, f"stat -c %s {path}")) == 4096
+
+    cijoe.run(f"rm -f {path}")
+
+
 def test_lease_layout_refuses_shared_blocks(cijoe, layout_lease):
     """XFS gives no layout map of a file that shares blocks: a write to it moves its data to new
     blocks, with the write already past its break. xal so hands out no extents of such a file."""

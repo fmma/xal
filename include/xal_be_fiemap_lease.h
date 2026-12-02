@@ -12,7 +12,9 @@
  * for a write lease, open elsewhere at all. REVOKED and REFUSED files are mapped again by the next
  * xal_extents_acquire() that can take a lease. xal_extents_attach_fd() goes from UNMAPPED, VALID,
  * REVOKED or REFUSED through MAPPING to VALID, or to REFUSED or UNMAPPED when it fails;
- * xal_extents_detach_fd() goes through EVICTING to UNMAPPED.
+ * xal_extents_detach_fd() goes through EVICTING to UNMAPPED. After xal_extents_commit() a VALID
+ * file goes through MAPPING once more, with its lease kept, on the first xal_extents_acquire() that
+ * finds it without readers.
  */
 enum xal_lease_state {
 	XAL_LEASE_UNMAPPED = 0,
@@ -32,6 +34,7 @@ struct xal_lease_entry {
 	_Atomic uint64_t expire_ns; ///< CLOCK_MONOTONIC time from which a broken lease may have
 				    ///< timed out; 0 when it cannot, or after a stale release
 	atomic_bool stale;	    ///< A release found the extents may no longer hold the data
+	atomic_bool behind;	    ///< A commit changed the file's blocks since it was mapped
 	atomic_bool ref;	    ///< Acquired since the eviction hand last passed
 	uint32_t slot;		    ///< Position in held[], or attached[] for ufd, while held; of
 				    ///< an inode no file holds, the next such inode

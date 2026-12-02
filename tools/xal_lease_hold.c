@@ -11,7 +11,7 @@
  *                       [--attach | --attach-rw [--write-own]] [--map-first] [--hold-open]
  *                       [--no-index [--cycles <n> [--other <file2>]]] [--link <file2>]
  *                       [--probe | --shm | --thread | --fork | --orphan | --idle <file2> |
- *                        --sweep] <dev_uri> <mountpoint> <file>
+ *                        --sweep | --commit <offset>:<length>] <dev_uri> <mountpoint> <file>
  *
  * --layout sets xal_opts.lease_layout.
  *
@@ -83,6 +83,17 @@
  * then prints
  *   SWEEP files=<n> failed=<n> err=<first error> leases=<held by this process> evicted=<n>
  * and exits; leases is from /proc/locks and evicted from xal_lease_stats().
+ *
+ * --commit, with --layout and --attach-rw, writes <length> bytes of "C" at <offset> of <file> as
+ * the holder of a layout does, both in whole blocks. It acquires, printing ACQUIRE err=<err>
+ * extents=<n>, maps the range with xal_extents_map_write(), printing MAP_WRITE err=<err>
+ * extents=<n> and a line per extent,
+ *   WEXTENT <i> offset=<file byte offset> byte=<device byte offset> bytes=<length> flag=<flag>
+ * writes the range on <dev_uri>, printing DEVICE_WRITE err=<err>, and commits it with the end of
+ * the range as the size, printing COMMIT err=<err>. Then come ACQUIRE_HELD err=<err> for an acquire
+ * while the first is held, RELEASE err=<err>, ACQUIRE_AGAIN err=<err> with the extents as --probe
+ * prints them, and STATS mapped=<n> breaks=<n> revoked=<n>, the counters of xal_lease_stats()
+ * since the attach.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -335,6 +346,98 @@ probe(struct xal *xal, struct xal_inode *inode, struct xal_inode *link)
 	if (g_no_index) {
 		probe_no_index(xal);
 	}
+
+	return 0;
+}
+
+static int
+commit_probe(struct xal *xal, struct xal_inode *inode, const char *dev, uint64_t offset,
+	     uint64_t length)
+{
+	struct xal_lease_stats before = {0}, after = {0};
+	uint32_t blocksize = xal_get_sb_blocksize(xal);
+	uint64_t pos = offset, end = offset + length;
+	struct xal_extent *wext = NULL;
+	struct xal_extents *extents;
+	void *buf = NULL;
+	uint32_t n = 0;
+	int err, bdev;
+
+	xal_lease_stats(xal, &before);
+	err = xal_extents_acquire(xal, inode, &extents);
+	printf("ACQUIRE err=%d extents=%u\n", err, err ? 0 : extents->count);
+	if (err) {
+		return 0;
+	}
+
+	err = xal_extents_map_write(xal, inode, offset, length, &wext, &n);
+	printf("MAP_WRITE err=%d extents=%u\n", err, n);
+	bdev = open(dev, O_WRONLY | O_DIRECT);
+	if (!err && bdev < 0) {
+		err = -errno;
+	}
+	if (!err) {
+		err = -posix_memalign(&buf, blocksize, length);
+	}
+	if (!err) {
+		memset(buf, 'C', length);
+	}
+	for (uint32_t i = 0; i < n && !err && pos < end; ++i) {
+		uint64_t ext_start = wext[i].start_offset * blocksize;
+		uint64_t ext_end = ext_start + wext[i].nblocks * blocksize;
+		uint64_t to = end < ext_end ? end : ext_end;
+		ssize_t done;
+
+		printf("WEXTENT %u offset=%" PRIu64 " byte=%" PRIu64 " bytes=%" PRIu64
+		       " flag=0x%02x\n",
+		       i, ext_start, wext[i].start_block * blocksize, ext_end - ext_start,
+		       wext[i].flag);
+		if (ext_start > pos || ext_end <= pos) {
+			err = -EIO;
+			break;
+		}
+		done = pwrite(bdev, (char *)buf + (pos - offset), to - pos,
+			      wext[i].start_block * blocksize + (pos - ext_start));
+		if (done != (ssize_t)(to - pos)) {
+			err = done < 0 ? -errno : -EIO;
+		}
+		pos = to;
+	}
+	if (!err && pos < end) {
+		err = -EIO;
+	}
+	printf("DEVICE_WRITE err=%d\n", err);
+	if (!err) {
+		printf("COMMIT err=%d\n", xal_extents_commit(xal, inode, offset, length, end));
+	}
+	if (bdev >= 0) {
+		close(bdev);
+	}
+	free(buf);
+	free(wext);
+
+	err = xal_extents_acquire(xal, inode, &extents);
+	printf("ACQUIRE_HELD err=%d\n", err);
+	if (!err) {
+		xal_extents_release(xal, inode);
+	}
+	printf("RELEASE err=%d\n", xal_extents_release(xal, inode));
+
+	err = xal_extents_acquire(xal, inode, &extents);
+	printf("ACQUIRE_AGAIN err=%d\n", err);
+	for (uint32_t i = 0; !err && i < extents->count; ++i) {
+		struct xal_extent *extent = xal_extent_at(xal, extents->extent_idx + i);
+
+		printf("EXTENT %u byte=%" PRIu64 " bytes=%" PRIu64 " flag=0x%02x\n", i,
+		       extent->start_block * blocksize, extent->nblocks * blocksize, extent->flag);
+	}
+	if (!err) {
+		xal_extents_release(xal, inode);
+	}
+	xal_lease_stats(xal, &after);
+	printf("STATS mapped=%" PRIu64 " breaks=%" PRIu64 " revoked=%" PRIu64 "\n",
+	       after.mapped - before.mapped, after.breaks - before.breaks,
+	       after.revoked - before.revoked);
 
 	return 0;
 }
@@ -660,6 +763,7 @@ main(int argc, char *argv[])
 	    {"no-index", no_argument, NULL, 'N'},
 	    {"cycles", required_argument, NULL, 'C'},
 	    {"other", required_argument, NULL, 'O'},
+	    {"commit", required_argument, NULL, 'c'}, // <offset>:<length>
 	    {NULL, 0, NULL, 0},
 	};
 	struct xal_opts opts = {0};
@@ -667,6 +771,7 @@ main(int argc, char *argv[])
 	sigset_t block, orig;
 	struct xal_inode *inode = NULL, *idle = NULL, *link = NULL;
 	char *idle_path = NULL, *link_path = NULL;
+	uint64_t commit_offset = 0, commit_length = 0;
 	struct xal *xal;
 	int c, mode = 0, err, ret;
 
@@ -733,6 +838,14 @@ main(int argc, char *argv[])
 		if (c == 'i') {
 			idle_path = optarg;
 		}
+		if (c == 'c' &&
+		    sscanf(optarg, "%" SCNu64 ":%" SCNu64, &commit_offset, &commit_length) != 2) {
+			mode = '?';
+			break;
+		}
+	}
+	if (mode == 'c' && (!opts.lease_layout || g_attach != O_RDWR || !commit_length)) {
+		mode = '?';
 	}
 	// Without an index there is one inode, the attached file's
 	if (g_no_index &&
@@ -745,7 +858,7 @@ main(int argc, char *argv[])
 			"[--attach | --attach-rw [--write-own]] [--map-first] [--hold-open] "
 			"[--no-index [--cycles <n> [--other <file2>]]] [--link <file2>] "
 			"[--probe | --shm | --thread | --fork | --orphan | --idle <file2> | "
-			"--sweep] "
+			"--sweep | --commit <offset>:<length>] "
 			"<dev_uri> <mountpoint> <file>\n",
 			argv[0]);
 		return 2;
@@ -846,6 +959,8 @@ main(int argc, char *argv[])
 		ret = orphan(xal, inode);
 	} else if (mode == 'w') {
 		ret = sweep(xal, inode);
+	} else if (mode == 'c') {
+		ret = commit_probe(xal, inode, argv[0], commit_offset, commit_length);
 	} else {
 		ret = hold(xal, inode, idle, mode == 't', &orig);
 	}

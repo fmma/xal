@@ -138,7 +138,8 @@ struct xal_opts {
 	 *  whatever the descriptor is open for, and a file open for writing elsewhere gets one too.
 	 *  A file that shares blocks or is on a realtime device gets no map: -ENXIO. The map holds
 	 *  until the lease is broken, so xal_extents_release() never maps the file again, whatever
-	 *  lease_no_recheck is. */
+	 *  lease_no_recheck is. A holder that writes the device itself keeps the lease: see
+	 *  xal_extents_map_write() and xal_extents_commit(). */
 	int lease_layout;
 };
 
@@ -762,7 +763,8 @@ xal_get_extents(struct xal *xal, char *path, struct xal_extents **extents);
  * @param extents Set to the file's extents on success
  *
  * @return On success, 0. -EAGAIN when the lease cannot be taken (the file is open for writing, or,
- * for a write lease, open elsewhere at all) or is being recalled, -ESTALE when the indexed path no
+ * for a write lease, open elsewhere at all) or is being recalled, or while readers hold the extents
+ * from before an xal_extents_commit(), -ESTALE when the indexed path no
  * longer leads to the indexed file, -ENOLCK when the inode is from an xal_extents_attach_fd()
  * without an inode, its file was detached and no attach has taken the inode since, -EMFILE when
  * xal is out of descriptors and every file holding one has readers, -ECHILD in a forked child,
@@ -800,6 +802,69 @@ xal_extents_acquire(struct xal *xal, struct xal_inode *inode, struct xal_extents
  */
 int
 xal_extents_release(struct xal *xal, struct xal_inode *inode);
+
+/**
+ * Map a range of a file for a write to its blocks on the device, under its layout lease
+ *
+ * xal_opts.lease_layout only, on a file attached with xal_extents_attach_fd() through a descriptor
+ * open for writing, and by a caller that holds the file's extents, see xal_extents_acquire(): the
+ * hold keeps the lease, and so the blocks, with the file until the write is on the device and
+ * committed. The file system allocates the blocks the range lacks, as unwritten, also past the end
+ * of the file. That breaks no lease, where a write or an fallocate() through the kernel breaks it.
+ * The call locks other I/O out and waits for the I/O in flight, and it waits for the log, so it is
+ * not for the path of a write to blocks that hold data: the extents of xal_extents_acquire() have
+ * those.
+ *
+ * The extents are in file order and cover the range without a hole. The first may start before the
+ * range and the last may end after it. One with XAL_EXTENT_UNWRITTEN reads as zeros through the
+ * file until xal_extents_commit(), whatever is on the device. They are not the extents of
+ * xal_extents_acquire(), which stay as they are for every reader that holds them.
+ *
+ * @param xal The xal struct obtained when opened with xal_open() or xal_open_from_uri()
+ * @param inode The inode of the attached file, whose extents the caller holds
+ * @param offset Start of the range, in bytes
+ * @param length Length of the range, in bytes
+ * @param extents Set to an array of the extents of the range, for the caller to free()
+ * @param count Set to the number of extents in the array
+ *
+ * @return On success, 0. -EAGAIN while the lease is being broken: release the extents, and map
+ * after the next xal_extents_acquire(). -ENOTSUP without xal_opts.lease_layout or on a file that
+ * is not attached, -EINVAL when no caller holds the extents, -EBADF when the descriptor is not
+ * open for writing, -ENOSPC when the file system has no blocks left, other negative errno on
+ * error.
+ */
+int
+xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
+		      struct xal_extent **extents, uint32_t *count);
+
+/**
+ * Make blocks written on the device the data of their file, under its layout lease
+ *
+ * For a caller that wrote every block of the range on the device, at the addresses of
+ * xal_extents_map_write(), and still holds the file's extents. The file system turns the unwritten
+ * blocks of the range to written, makes the file size bytes long if that is longer, sets its time
+ * stamps and drops the cached pages of the range. It takes the caller's word for the blocks: one
+ * left unwritten on the device shows what the device held. The lease stays. The call waits for the
+ * log.
+ *
+ * The file's extents have changed, so the extents of xal_extents_acquire() are behind. Readers
+ * that hold them keep them, and a block they lack reads as the zeros it held before the write. A
+ * later xal_extents_acquire() returns -EAGAIN until the last of them has released, and the first
+ * after that maps the file again, under the same lease.
+ *
+ * @param xal The xal struct obtained when opened with xal_open() or xal_open_from_uri()
+ * @param inode The inode of the attached file, whose extents the caller holds
+ * @param offset Start of the range, in bytes: a multiple of the block size
+ * @param length Length of the range, in bytes: a multiple of the block size
+ * @param size The size the file has at least after the commit, in bytes; 0 leaves it
+ *
+ * @return On success, 0. -ENOTSUP and -EINVAL as xal_extents_map_write(), -EINVAL also for a range
+ * off the block grid, -ESTALE when the kernel has let a writer past the broken lease, so that the
+ * blocks may not be the file's, other negative errno on error.
+ */
+int
+xal_extents_commit(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
+		   uint64_t size);
 
 /**
  * Hold a file's lease on the caller's descriptor of it, and map the file now
