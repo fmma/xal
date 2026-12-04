@@ -141,6 +141,13 @@ struct xal_opts {
 	 *  lease_no_recheck is. A holder that writes the device itself keeps the lease: see
 	 *  xal_extents_map_write() and xal_extents_commit(). */
 	int lease_layout;
+
+	/** lease_layout only: how many bytes xal_extents_map_write() asks the file system for when
+	 *  the range ends at or past the end of the file, if that is more than the range. The
+	 *  write maps that fall inside the blocks so given cost no call to the file system. The
+	 *  blocks stay with the file, unwritten and past its end, until it is truncated. 0 to ask
+	 *  for the range only. */
+	uint64_t lease_layout_ahead;
 };
 
 /**
@@ -820,6 +827,11 @@ xal_extents_release(struct xal *xal, struct xal_inode *inode);
  * file until xal_extents_commit(), whatever is on the device. They are not the extents of
  * xal_extents_acquire(), which stay as they are for every reader that holds them.
  *
+ * xal keeps the extents of the last map of a file while it holds the lease, and a map of a range
+ * inside them makes no call to the file system. With xal_opts.lease_layout_ahead a map at the end
+ * of the file asks for more than its range, so that the writes that follow find their blocks
+ * there.
+ *
  * @param xal The xal struct obtained when opened with xal_open() or xal_open_from_uri()
  * @param inode The inode of the attached file, whose extents the caller holds
  * @param offset Start of the range, in bytes
@@ -865,6 +877,48 @@ xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset,
 int
 xal_extents_commit(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
 		   uint64_t size);
+
+/**
+ * Keep the commit of a range written on the device for later, under its layout lease
+ *
+ * As xal_extents_commit(), without the call to the file system: xal notes the range and commits
+ * it at xal_extents_commit_flush(), and by itself before it gives the lease up, whether a break,
+ * xal_extents_detach_fd() or xal_close() takes it. Until then the file is as before the write for
+ * everybody else: the blocks read as zeros through the file, its size and its time stamps have
+ * not changed, and the extents of xal_extents_acquire() do not have them as data. A range that
+ * follows the one kept last is joined to it. The file is at least as long as the end of the range
+ * after its commit.
+ *
+ * What is kept is lost when the process ends without one of the calls above, and when the kernel
+ * has timed the lease out before xal could commit: the blocks then stay unwritten.
+ *
+ * @param xal The xal struct obtained when opened with xal_open() or xal_open_from_uri()
+ * @param inode The inode of the attached file, whose extents the caller holds
+ * @param offset Start of the range, in bytes: a multiple of the block size
+ * @param length Length of the range, in bytes: a multiple of the block size
+ *
+ * @return On success, 0. -ENOTSUP and -EINVAL as xal_extents_map_write(), -EINVAL also for a range
+ * off the block grid, -ENOMEM when the range could not be noted.
+ */
+int
+xal_extents_commit_later(struct xal *xal, struct xal_inode *inode, uint64_t offset,
+			 uint64_t length);
+
+/**
+ * Commit the ranges kept by xal_extents_commit_later()
+ *
+ * One call to the file system for each range kept, each as xal_extents_commit(). The caller need
+ * not hold the file's extents.
+ *
+ * @param xal The xal struct obtained when opened with xal_open() or xal_open_from_uri()
+ * @param inode The inode of the attached file
+ *
+ * @return On success, also when nothing was kept, 0. -ENOTSUP without xal_opts.lease_layout or on
+ * a file that is not attached, else the first error of a commit: the other ranges were still
+ * tried, and none is kept any longer.
+ */
+int
+xal_extents_commit_flush(struct xal *xal, struct xal_inode *inode);
 
 /**
  * Hold a file's lease on the caller's descriptor of it, and map the file now
@@ -925,13 +979,15 @@ int
 xal_extents_detach_fd(struct xal *xal, struct xal_inode *inode);
 
 struct xal_lease_stats {
-	uint64_t mapped;  ///< Files mapped under a lease, counting re-maps
-	uint64_t refused; ///< Refused leases: open for writing, or, for a write lease, elsewhere
-	uint64_t breaks;  ///< Lease-break notifications received
-	uint64_t revoked; ///< Leases released after a break, or after a release found them stale
-	uint64_t rescans; ///< Times every lease was checked because notifications were lost
-	uint64_t stale;	  ///< Releases that found the extents may no longer hold the file's data
-	uint64_t evicted; ///< Leases dropped on files without readers, to stay within lease_max
+	uint64_t mapped;     ///< Files mapped under a lease, counting re-maps
+	uint64_t refused;    ///< Refused leases: open for writing, or, for a write lease, elsewhere
+	uint64_t breaks;     ///< Lease-break notifications received
+	uint64_t revoked;    ///< Leases released after a break, or after a release found them stale
+	uint64_t rescans;    ///< Times every lease was checked because notifications were lost
+	uint64_t stale;	     ///< Releases that found the extents may no longer hold the file's data
+	uint64_t evicted;    ///< Leases dropped on files without readers, to stay within lease_max
+	uint64_t write_maps; ///< Calls to the file system for xal_extents_map_write()
+	uint64_t commits;    ///< Calls to the file system that committed a range
 };
 
 /**

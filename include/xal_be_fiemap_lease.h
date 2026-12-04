@@ -26,6 +26,11 @@ enum xal_lease_state {
 	XAL_LEASE_EVICTING = 6,
 };
 
+struct xal_lease_range {
+	uint64_t offset; ///< In bytes
+	uint64_t length;
+};
+
 struct xal_lease_entry {
 	int fd;		     ///< Holds the lease, and keeps the inode alive if xal's; -1 if none
 	atomic_int state;    ///< One of enum xal_lease_state
@@ -39,8 +44,15 @@ struct xal_lease_entry {
 	uint32_t slot;		    ///< Position in held[], or attached[] for ufd, while held; of
 				    ///< an inode no file holds, the next such inode
 	int ufd; ///< The caller's descriptor from xal_extents_attach_fd(), never closed; -1 if none
-	int ltype;	       ///< F_RDLCK, or F_WRLCK on a caller's descriptor open for writing
-	struct timespec ctime; ///< The file's ctime once the lease was taken, for a write lease
+	int ltype;		 ///< F_RDLCK, or F_WRLCK on a caller's descriptor open for writing
+	struct timespec ctime;	 ///< The file's ctime once the lease was taken, for a write lease
+	struct xal_extent *resv; ///< Extents of the last xal_extents_map_write(), while leased
+	uint32_t resv_n;
+	uint64_t resv_off; ///< The range resv covers without a hole, in bytes
+	uint64_t resv_end;
+	struct xal_lease_range *kept; ///< Ranges of xal_extents_commit_later() not committed yet
+	uint32_t nkept;
+	uint32_t kept_cap;
 };
 
 KHASH_MAP_INIT_INT(fd_to_idx, uint32_t)
@@ -73,6 +85,7 @@ struct xal_lease_set {
 	uint32_t fiemap_batch;	    ///< xal_opts.lease_fiemap_batch, or XAL_FIEMAP_BATCH for 0
 	bool recheck;		    ///< Neither xal_opts.lease_no_recheck nor lease_layout
 	int layout_dev;		    ///< The layout_lease device with xal_opts.lease_layout, else -1
+	uint64_t ahead;		    ///< xal_opts.lease_layout_ahead
 
 	// Of a handle without an index, whose inodes xal_extents_attach_fd() makes
 	struct xal_pool entry_pool; ///< Holds entries, so that they grow in place under the readers

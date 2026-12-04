@@ -260,12 +260,17 @@ after a commit: the readers that hold them keep them, and the first
 `xal_extents_acquire()` after the last of them has released maps the file
 again, under the same lease. A write that does not cover whole blocks cannot
 be committed and goes through the kernel, which breaks the lease.
+Both calls can come off the path of a write. `xal_extents_commit_later()`
+keeps the commit of a write, and xal makes it at
+`xal_extents_commit_flush()` and by itself before it gives the lease up. With
+`xal_opts.lease_layout_ahead` a write map at the end of the file asks for the
+blocks of the writes that follow, and their maps make no call.
 `experimental/layout_lease/README.md` has what the lease covers, and the
 kernel option it needs.
 
 It does not support `shm_name`. See `xal_extents_acquire()`,
-`xal_extents_release()`, `xal_extents_attach_fd()`, `xal_extents_map_write()`
-and `xal_extents_commit()` in `include/libxal.h`.
+`xal_extents_release()`, `xal_extents_attach_fd()`, `xal_extents_map_write()`,
+`xal_extents_commit()` and `xal_extents_commit_later()` in `include/libxal.h`.
 
 #### File lookup modes
 

@@ -301,9 +301,43 @@ lease_close(struct xal_lease_set *ls, int fd)
 }
 
 /*
+ * Called with ls->lock held. Commits the ranges kept for e, each with a call that waits for the
+ * log. Works while the lease is being broken. Returns 0 or the first error; nothing stays kept.
+ */
+static int
+lease_kept_flush(struct xal_lease_set *ls, struct xal_lease_entry *e)
+{
+	int err = 0;
+
+	if (!e->nkept) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < e->nkept; ++i) {
+		struct layout_lease_commit arg = {
+		    .fd = e->ufd,
+		    .offset = e->kept[i].offset,
+		    .length = e->kept[i].length,
+		    .size = e->kept[i].offset + e->kept[i].length,
+		};
+
+		if (ioctl(ls->layout_dev, LAYOUT_LEASE_IOC_COMMIT, &arg)) {
+			XAL_DEBUG("FAILED: LAYOUT_LEASE_IOC_COMMIT of a kept range; errno(%d)",
+				  errno);
+			err = err ? err : -errno;
+		} else {
+			ls->stats.commits++;
+		}
+	}
+	e->nkept = 0;
+	atomic_store(&e->behind, true);
+
+	return err;
+}
+
+/*
  * Called with ls->lock held. Forgets the lease of e. A descriptor of xal's is closed by
  * lease_unlock(), after ls->lock is released, and a break that comes meanwhile finds no entry in
- * fd_map; on the caller's descriptor the lease is released here.
+ * fd_map; on the caller's descriptor the lease is released here, after the commits kept for it.
  */
 static void
 lease_drop(struct xal_lease_set *ls, struct xal_lease_entry *e)
@@ -314,6 +348,18 @@ lease_drop(struct xal_lease_set *ls, struct xal_lease_entry *e)
 	if (e->fd < 0) {
 		return;
 	}
+
+	if (e->fd == e->ufd && ls->layout_dev >= 0) {
+		lease_kept_flush(ls, e);
+	}
+	/* The blocks are the file's only as long as the lease says so */
+	free(e->resv);
+	e->resv = NULL;
+	e->resv_n = 0;
+	free(e->kept);
+	e->kept = NULL;
+	e->nkept = 0;
+	e->kept_cap = 0;
 
 	/* The number may have gone to another entry, if the caller closed an attached descriptor */
 	it = kh_get(fd_to_idx, ls->fd_map, e->fd);
@@ -1443,38 +1489,58 @@ lease_entry_layout(struct xal *xal, struct xal_inode *inode, struct xal_lease_se
 	return e;
 }
 
-int
-xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
-		      struct xal_extent **extents, uint32_t *count)
+/*
+ * Called with ls->lock held. Copies the extents kept for e that hold [offset, end), if they cover
+ * it: 0 with a new array, -ENOENT when they do not, -ENOMEM.
+ */
+static int
+resv_copy(const struct xal_lease_entry *e, uint32_t blocksize, uint64_t offset, uint64_t end,
+	  struct xal_extent **extents, uint32_t *count)
 {
-	struct layout_lease_map arg = {.flags = LAYOUT_LEASE_MAP_WRITE};
-	struct layout_lease_extent *ext;
-	struct xal_lease_entry *e;
-	struct xal_lease_set *ls;
-	struct ext_vec vec = {0};
-	uint64_t pos = offset, end;
-	uint32_t blocksize;
-	int err;
+	uint32_t first = e->resv_n, n = 0;
+	struct xal_extent *out;
 
-	e = lease_entry_layout(xal, inode, &ls, &err);
-	if (!e) {
-		return err;
+	if (!e->resv || offset < e->resv_off || end > e->resv_end) {
+		return -ENOENT;
 	}
-	if (!extents || !count || !length || length > UINT64_MAX - offset) {
-		return -EINVAL;
+	for (uint32_t i = 0; i < e->resv_n; ++i) {
+		uint64_t start = e->resv[i].start_offset * blocksize;
+
+		if (start + e->resv[i].nblocks * blocksize <= offset || start >= end) {
+			continue;
+		}
+		first = first == e->resv_n ? i : first;
+		n++;
 	}
-	/* Being broken: the breaker waits for this caller's release */
-	if (atomic_load(&e->state) != XAL_LEASE_VALID) {
-		return -EAGAIN;
+	if (!n) {
+		return -ENOENT;
 	}
-	blocksize = xal->sb.blocksize;
-	end = offset + length;
+	out = malloc(n * sizeof(*out));
+	if (!out) {
+		return -ENOMEM;
+	}
+	memcpy(out, &e->resv[first], n * sizeof(*out));
+	*extents = out;
+	*count = n;
+
+	return 0;
+}
+
+/* Maps [offset, end) for a write with calls to the file system; 0 with the extents in vec */
+static int
+map_write_range(struct xal_lease_set *ls, int fd, uint64_t offset, uint64_t end,
+		struct ext_vec *vec)
+{
+	struct layout_lease_map arg = {.fd = fd, .flags = LAYOUT_LEASE_MAP_WRITE};
+	uint32_t blocksize = ls->xal->sb.blocksize;
+	struct layout_lease_extent *ext;
+	uint64_t pos = offset;
+	int err = 0;
 
 	ext = malloc((size_t)ls->fiemap_batch * sizeof(*ext));
 	if (!ext) {
 		return -ENOMEM;
 	}
-	arg.fd = e->ufd;
 	arg.extents = (uintptr_t)ext;
 
 	while (pos < end && !err) {
@@ -1490,7 +1556,7 @@ xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset,
 		}
 
 		for (uint32_t i = 0; i < arg.count && !err; ++i) {
-			struct xal_extent *extent = ext_vec_next(&vec);
+			struct xal_extent *extent = ext_vec_next(vec);
 
 			if (!extent) {
 				err = -ENOMEM;
@@ -1509,14 +1575,70 @@ xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset,
 	}
 	free(ext);
 	if (err) {
-		free(vec.v);
+		free(vec->v);
+		memset(vec, 0, sizeof(*vec));
+	}
+
+	return err;
+}
+
+int
+xal_extents_map_write(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length,
+		      struct xal_extent **extents, uint32_t *count)
+{
+	struct xal_lease_entry *e;
+	struct xal_lease_set *ls;
+	struct ext_vec vec = {0};
+	uint64_t end, ask;
+	uint32_t blocksize;
+	int err;
+
+	e = lease_entry_layout(xal, inode, &ls, &err);
+	if (!e) {
+		return err;
+	}
+	if (!extents || !count || !length || length > UINT64_MAX - offset) {
+		return -EINVAL;
+	}
+	/* Being broken: the breaker waits for this caller's release */
+	if (atomic_load(&e->state) != XAL_LEASE_VALID) {
+		return -EAGAIN;
+	}
+	blocksize = xal->sb.blocksize;
+	end = offset + length;
+
+	pthread_mutex_lock(&ls->lock);
+	err = resv_copy(e, blocksize, offset, end, extents, count);
+	lease_unlock(ls);
+	if (err != -ENOENT) {
 		return err;
 	}
 
-	*extents = vec.v;
-	*count = vec.n;
+	/* A write at the end of the file is followed by more: ask for their blocks with it */
+	ask = end;
+	if (ls->ahead > length && end >= inode->size && ls->ahead <= UINT64_MAX - offset) {
+		ask = (offset + ls->ahead + blocksize - 1) / blocksize * blocksize;
+	}
+	err = map_write_range(ls, e->ufd, offset, ask, &vec);
+	if (err == -ENOSPC && ask > end) {
+		err = map_write_range(ls, e->ufd, offset, end, &vec);
+	}
+	if (err) {
+		return err;
+	}
 
-	return 0;
+	/* The caller holds the extents, so the lease, and with it the entry's lists, stay */
+	pthread_mutex_lock(&ls->lock);
+	ls->stats.write_maps++;
+	free(e->resv);
+	e->resv = vec.v;
+	e->resv_n = vec.n;
+	e->resv_off = vec.v[0].start_offset * blocksize;
+	e->resv_end = (vec.v[vec.n - 1].start_offset + vec.v[vec.n - 1].nblocks) * blocksize;
+	err = resv_copy(e, blocksize, offset, end, extents, count);
+	lease_unlock(ls);
+
+	return err == -ENOENT ? -EIO : err;
 }
 
 int
@@ -1539,8 +1661,75 @@ xal_extents_commit(struct xal *xal, struct xal_inode *inode, uint64_t offset, ui
 	}
 	/* The readers keep the old extents; the first acquire after the last of them maps again */
 	atomic_store(&e->behind, true);
+	pthread_mutex_lock(&ls->lock);
+	ls->stats.commits++;
+	lease_unlock(ls);
 
 	return 0;
+}
+
+int
+xal_extents_commit_later(struct xal *xal, struct xal_inode *inode, uint64_t offset, uint64_t length)
+{
+	struct xal_lease_range *last;
+	struct xal_lease_entry *e;
+	struct xal_lease_set *ls;
+	int err;
+
+	e = lease_entry_layout(xal, inode, &ls, &err);
+	if (!e) {
+		return err;
+	}
+	if (!length || length > UINT64_MAX - offset || (offset | length) % xal->sb.blocksize) {
+		return -EINVAL;
+	}
+
+	pthread_mutex_lock(&ls->lock);
+	last = e->nkept ? &e->kept[e->nkept - 1] : NULL;
+	if (last && last->offset + last->length == offset) {
+		last->length += length;
+	} else {
+		if (e->nkept == e->kept_cap) {
+			uint32_t cap = e->kept_cap ? e->kept_cap * 2 : 8;
+			struct xal_lease_range *kept = realloc(e->kept, cap * sizeof(*kept));
+
+			if (!kept) {
+				lease_unlock(ls);
+				return -ENOMEM;
+			}
+			e->kept = kept;
+			e->kept_cap = cap;
+		}
+		e->kept[e->nkept].offset = offset;
+		e->kept[e->nkept].length = length;
+		e->nkept++;
+	}
+	lease_unlock(ls);
+
+	return 0;
+}
+
+int
+xal_extents_commit_flush(struct xal *xal, struct xal_inode *inode)
+{
+	struct xal_lease_entry *e;
+	struct xal_lease_set *ls;
+	uint32_t idx;
+	int err;
+
+	e = lease_entry(xal, inode, &ls, &idx, &err);
+	if (!e) {
+		return err;
+	}
+	if (ls->layout_dev < 0 || e->ufd < 0) {
+		return -ENOTSUP;
+	}
+
+	pthread_mutex_lock(&ls->lock);
+	err = lease_kept_flush(ls, e);
+	lease_unlock(ls);
+
+	return err;
 }
 
 /* Called with ls->lock held. Forgets the caller's descriptor of e. */
@@ -1983,6 +2172,7 @@ xal_be_fiemap_lease_init(struct xal *xal, const char *mountpoint, const struct x
 	/* A layout holds until its lease is broken: nothing to map again */
 	ls->recheck = !opts->lease_no_recheck && !opts->lease_layout;
 	ls->fiemap_batch = opts->lease_fiemap_batch ? opts->lease_fiemap_batch : XAL_FIEMAP_BATCH;
+	ls->ahead = opts->lease_layout ? opts->lease_layout_ahead : 0;
 	lease_break_time();
 	ls->max_held = opts->lease_max;
 	if (!ls->max_held) {

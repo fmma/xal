@@ -1206,6 +1206,97 @@ def test_lease_layout_commit_takes_whole_blocks(cijoe, layout_lease):
     cijoe.run(f"rm -f {path}")
 
 
+KEPT_RE = re.compile(r"KEPT size=(\d+) write_maps=(\d+) commits=(\d+)")
+FLUSH_RE = re.compile(r"FLUSH err=(-?\d+) size=(\d+) write_maps=(\d+) commits=(\d+)")
+
+
+def _start_keep(cijoe, dev_path, mountpoint, path, offset, length, writes, ahead=0):
+    """Start xal_lease_hold --keep on path; return (pid, log, [size, write_maps, commits]) once
+    it has written, kept every commit and released the extents."""
+
+    option = f"--layout --attach-rw --no-index --keep {offset}:{length}:{writes}"
+    if ahead:
+        option += f" --ahead {ahead}"
+    pid, _, log = _start_hold(cijoe, dev_path, mountpoint, path, option)
+    out = log.read_text()
+    for i in range(writes):
+        assert f"WRITE {i} map=0 device=0 keep=0" in out, out
+    m = KEPT_RE.search(out)
+    assert m, out
+    return pid, log, [int(g) for g in m.groups()]
+
+
+def test_lease_layout_kept_commit_shows_at_the_flush(cijoe, layout_lease):
+    """The holder of a layout writes past the end of its file four times and keeps the commits.
+    Until the flush the file is as before for everybody else. The flush commits the four writes
+    with one call, since each follows the one before."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_kept"
+    _fill(cijoe, path, "A", 4096)
+
+    pid, log, kept = _start_keep(cijoe, dev_path, mountpoint, path, 4096, 65536, 4)
+    assert kept == [4096, 4, 0], f"not four maps and no commit:\n{log.read_text()}"
+    assert int(_capture(cijoe, f"stat -c %s {path}")) == 4096
+
+    cijoe.run(f"sudo kill -USR1 {pid}")
+    m = _wait_for(log, FLUSH_RE, 10)
+    assert [int(g) for g in m.groups()] == [0, 4096 + 4 * 65536, 4, 1], log.read_text()
+    assert int(_capture(cijoe, f"stat -c %s {path}")) == 4096 + 4 * 65536
+    assert _capture(cijoe, f"head -c 4096 {path} | tr -d A | wc -c") == "0"
+    assert _capture(cijoe, f"tail -c {4 * 65536} {path} | tr -d C | wc -c") == "0"
+
+    _stop_hold(cijoe, pid)
+    cijoe.run(f"rm -f {path}")
+
+
+def test_lease_layout_kept_commit_is_made_before_the_lease_goes(cijoe, layout_lease):
+    """A writer through the kernel breaks the lease of a file with kept commits. xal commits them
+    before it gives the lease up, so the blocks hold the holder's bytes when the writer goes on."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_kept_break"
+    _fill(cijoe, path, "A", 4096)
+
+    pid, log, kept = _start_keep(cijoe, dev_path, mountpoint, path, 4096, 65536, 2)
+    assert kept == [4096, 2, 0], log.read_text()
+
+    end = 4096 + 2 * 65536
+    cijoe.run(f"sh -c 'printf B | dd of={path} bs=1 seek={end} conv=notrunc status=none'")
+    assert int(_capture(cijoe, f"stat -c %s {path}")) == end + 1
+    assert _capture(cijoe, f"head -c 4096 {path} | tr -d A | wc -c") == "0"
+    got = _capture(cijoe, f"dd if={path} bs=4096 skip=1 count=32 status=none | tr -d C | wc -c")
+    assert got == "0", "the kept writes do not hold the bytes after the break"
+    assert _capture(cijoe, f"tail -c 1 {path}") == "B"
+
+    _stop_hold(cijoe, pid)
+    assert "FINAL size=" in log.read_text()
+    cijoe.run(f"rm -f {path}")
+
+
+def test_lease_layout_map_ahead_asks_the_file_system_once(cijoe, layout_lease):
+    """With lease_layout_ahead the first write map at the end of the file asks for the blocks of
+    the writes that follow, and those maps make no call. The blocks asked for and not written
+    stay with the file, past its end."""
+
+    dev_path, mountpoint = _require_fixture(cijoe)
+    path = f"{mountpoint}/xal_lease_layout_ahead"
+    _fill(cijoe, path, "A", 4096)
+
+    pid, log, kept = _start_keep(cijoe, dev_path, mountpoint, path, 4096, 65536, 4, ahead=1 << 20)
+    assert kept == [4096, 1, 0], f"not one map for four writes:\n{log.read_text()}"
+
+    cijoe.run(f"sudo kill -USR1 {pid}")
+    m = _wait_for(log, FLUSH_RE, 10)
+    assert [int(g) for g in m.groups()] == [0, 4096 + 4 * 65536, 1, 1], log.read_text()
+    assert _capture(cijoe, f"tail -c {4 * 65536} {path} | tr -d C | wc -c") == "0"
+    assert int(_capture(cijoe, f"stat -c %b {path}")) * 512 >= 4096 + (1 << 20)
+
+    _stop_hold(cijoe, pid)
+    assert int(_capture(cijoe, f"stat -c %s {path}")) == 4096 + 4 * 65536
+    cijoe.run(f"rm -f {path}")
+
+
 def test_lease_layout_refuses_shared_blocks(cijoe, layout_lease):
     """XFS gives no layout map of a file that shares blocks: a write to it moves its data to new
     blocks, with the write already past its break. xal so hands out no extents of such a file."""
